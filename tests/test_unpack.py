@@ -130,29 +130,39 @@ class LayoutEditor:
 
 def make_layer(entries) -> bytes:
     """entries: list of (name, kind, payload); kind in
-    file/dir/symlink/hardlink."""
+    file/dir/symlink/hardlink.
+
+    *payload* is bytes/str for files and link targets; it may also be a dict
+    with ``data``/``linkname`` plus optional ``mode``, ``uid``, ``gid`` and
+    ``mtime`` overrides.
+    """
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
         for name, kind, payload in entries:
             ti = tarfile.TarInfo(name)
             ti.mtime = 1_700_000_000
+            meta = payload if isinstance(payload, dict) else {}
+            payload = meta.get("data", payload) if meta else payload
+            for key in ("mode", "uid", "gid", "mtime"):
+                if key in meta:
+                    setattr(ti, key, meta[key])
             if kind == "dir":
                 ti.type = tarfile.DIRTYPE
-                ti.mode = 0o755
+                ti.mode = meta.get("mode", 0o755)
                 tf.addfile(ti)
             elif kind == "file":
                 data = payload if isinstance(payload, bytes) else payload.encode()
                 ti.type = tarfile.REGTYPE
-                ti.mode = 0o644
+                ti.mode = meta.get("mode", 0o644)
                 ti.size = len(data)
                 tf.addfile(ti, io.BytesIO(data))
             elif kind == "symlink":
                 ti.type = tarfile.SYMTYPE
-                ti.linkname = payload
+                ti.linkname = meta.get("linkname", payload)
                 tf.addfile(ti)
             elif kind == "hardlink":
                 ti.type = tarfile.LNKTYPE
-                ti.linkname = payload
+                ti.linkname = meta.get("linkname", payload)
                 tf.addfile(ti)
     return buf.getvalue()
 
@@ -327,14 +337,39 @@ def test_not_a_tar(client):
 # ---------------------------------------------------------------------------
 
 
-def _with_layer2(sample, layer_bytes):
+def _with_layer2(sample, layer_bytes, diff_id=None):
     """Replace layer 2 (plain tar) with a crafted one, fixing diff_ids."""
     ed = LayoutEditor(sample)
     ed.set_layer_blob(1, MT_LAYER, layer_bytes)
     cfg = ed.config()
-    cfg["rootfs"]["diff_ids"][1] = f"sha256:{sha256(layer_bytes)}"
+    cfg["rootfs"]["diff_ids"][1] = diff_id or f"sha256:{sha256(layer_bytes)}"
     ed.set_config(cfg)
     return ed.to_bytes()
+
+
+def _replace_layers(sample, layer_byteses):
+    """Replace all layers of the sample with crafted ones, fixing diff_ids."""
+    ed = LayoutEditor(sample)
+    m = ed.manifest()
+    cfg = ed.config()
+    new_layers = []
+    new_diffs = []
+    for i, raw in enumerate(layer_byteses):
+        h = sha256(raw)
+        ed.files[f"blobs/sha256/{h}"] = raw
+        new_layers.append({"mediaType": MT_LAYER, "digest": f"sha256:{h}",
+                           "size": len(raw)})
+        new_diffs.append(f"sha256:{h}")
+    m["layers"] = new_layers
+    ed._write_manifest(m)
+    cfg["rootfs"]["diff_ids"] = new_diffs
+    ed.set_config(cfg)
+    return ed.to_bytes()
+
+
+def members_by_name(content: bytes):
+    with tarfile.open(fileobj=io.BytesIO(content), mode="r:") as tf:
+        return {m.name: m for m in tf.getmembers()}
 
 
 def test_dotdot_entry_rejected(client, sample):
@@ -448,3 +483,185 @@ def test_hardlink_pair_preserved_in_output(client, sample):
     else:
         assert b == ("file", b"shared\n")
         assert a == ("hardlink", "app/data/alias.txt")
+
+
+# ---------------------------------------------------------------------------
+# metadata fidelity and unprivileged operation (000 / 0555 modes, UID/GID)
+# ---------------------------------------------------------------------------
+
+
+def test_zero_mode_file_unpacks(client, sample):
+    # mode 000 must not make the service fail to read its own output.
+    layer = make_layer([
+        ("app/data/locked.txt", "file", {"mode": 0o000, "data": b"locked\n"}),
+    ])
+    r = unpack(client, _with_layer2(sample, layer))
+    assert r.status_code == 200, r.text
+    fs = read_rootfs(r.content)
+    assert fs["app/data/locked.txt"] == ("file", b"locked\n")
+    assert members_by_name(r.content)["app/data/locked.txt"].mode == 0o000
+
+
+def test_zero_mode_directory_with_children(client, sample):
+    layer = make_layer([
+        ("app/data/locked", "dir", {"mode": 0o000}),
+        ("app/data/locked/inside.txt", "file",
+         {"mode": 0o000, "data": b"inside\n"}),
+    ])
+    r = unpack(client, _with_layer2(sample, layer))
+    assert r.status_code == 200, r.text
+    ms = members_by_name(r.content)
+    assert ms["app/data/locked"].mode == 0o000
+    assert ms["app/data/locked/inside.txt"].mode == 0o000
+    assert read_rootfs(r.content)["app/data/locked/inside.txt"] == (
+        "file", b"inside\n")
+
+
+def test_read_only_directory_does_not_break_later_layers(client, sample):
+    layer = make_layer([
+        ("app/data/ro", "dir", {"mode": 0o555}),
+        ("app/data/ro/first.txt", "file", b"first\n"),
+        ("app/data/ro/first.txt", "file", {"mode": 0o600, "data": b"second\n"}),
+    ])
+    r = unpack(client, _with_layer2(sample, layer))
+    assert r.status_code == 200, r.text
+    fs = read_rootfs(r.content)
+    assert fs["app/data/ro/first.txt"] == ("file", b"second\n")
+    assert members_by_name(r.content)["app/data/ro"].mode == 0o555
+
+
+def test_output_preserves_mode_uid_gid_mtime(client, sample):
+    layer = make_layer([
+        ("app/data/meta", "dir",
+         {"mode": 0o750, "uid": 1001, "gid": 1002, "mtime": 1_600_000_000}),
+        ("app/data/meta/f.txt", "file",
+         {"mode": 0o640, "uid": 2003, "gid": 2004, "mtime": 1_600_000_123,
+          "data": b"meta\n"}),
+        ("app/data/meta/link", "symlink", "f.txt"),
+        ("app/data/meta/locked", "file",
+         {"mode": 0o000, "uid": 4007, "gid": 4008, "mtime": 1_600_000_789,
+          "data": b"locked\n"}),
+    ])
+    r = unpack(client, _with_layer2(sample, layer))
+    assert r.status_code == 200, r.text
+    ms = members_by_name(r.content)
+    d = ms["app/data/meta"]
+    assert (d.mode, d.uid, d.gid, d.mtime) == (0o750, 1001, 1002, 1_600_000_000)
+    f = ms["app/data/meta/f.txt"]
+    assert (f.mode, f.uid, f.gid, f.mtime) == (0o640, 2003, 2004, 1_600_000_123)
+    locked = ms["app/data/meta/locked"]
+    assert (locked.mode, locked.uid, locked.gid, locked.mtime) == (
+        0o000, 4007, 4008, 1_600_000_789)
+
+
+def test_upper_layer_updates_metadata(client, sample):
+    lower = make_layer([
+        ("app/data/meta.txt", "file",
+         {"mode": 0o600, "uid": 10, "gid": 20, "mtime": 1_500_000_000,
+          "data": b"lower\n"}),
+    ])
+    upper = make_layer([
+        ("app/data/meta.txt", "file",
+         {"mode": 0o644, "uid": 30, "gid": 40, "mtime": 1_700_000_000,
+          "data": b"upper\n"}),
+    ])
+    r = unpack(client, _replace_layers(sample, [lower, upper]))
+    assert r.status_code == 200, r.text
+    m = members_by_name(r.content)["app/data/meta.txt"]
+    assert (m.mode, m.uid, m.gid, m.mtime) == (
+        0o644, 30, 40, 1_700_000_000)
+    assert read_rootfs(r.content)["app/data/meta.txt"] == ("file", b"upper\n")
+
+
+def test_hardlink_overwrite_keeps_other_end_metadata(client, sample):
+    lower = make_layer([
+        ("bin/tool", "file",
+         {"mode": 0o755, "uid": 11, "gid": 12, "mtime": 1_500_000_000,
+          "data": b"tool-v1\n"}),
+        ("bin/tool-link", "hardlink", "bin/tool"),
+    ])
+    upper = make_layer([
+        ("bin/tool", "file",
+         {"mode": 0o700, "uid": 21, "gid": 22, "mtime": 1_700_000_000,
+          "data": b"tool-v2\n"}),
+    ])
+    r = unpack(client, _replace_layers(sample, [lower, upper]))
+    assert r.status_code == 200, r.text
+    fs = read_rootfs(r.content)
+    assert fs["bin/tool"] == ("file", b"tool-v2\n")
+    assert fs["bin/tool-link"] == ("file", b"tool-v1\n")
+    ms = members_by_name(r.content)
+    newer = ms["bin/tool"]
+    assert (newer.mode, newer.uid, newer.gid, newer.mtime) == (
+        0o700, 21, 22, 1_700_000_000)
+    older = ms["bin/tool-link"]
+    assert (older.mode, older.uid, older.gid, older.mtime) == (
+        0o755, 11, 12, 1_500_000_000)
+
+
+def test_whiteout_then_recreate_uses_new_metadata(client, sample):
+    lower = make_layer([
+        ("app/data/thing", "dir",
+         {"mode": 0o700, "uid": 1, "gid": 2, "mtime": 1_500_000_000}),
+        ("app/data/thing/x", "file",
+         {"mode": 0o600, "uid": 3, "gid": 4, "mtime": 1_400_000_000,
+          "data": b"old\n"}),
+    ])
+    upper = make_layer([
+        ("app/data/.wh.thing", "file", b""),
+        ("app/data/thing", "dir",
+         {"mode": 0o755, "uid": 5, "gid": 6, "mtime": 1_600_000_000}),
+        ("app/data/thing/x", "file",
+         {"mode": 0o644, "uid": 7, "gid": 8, "mtime": 1_700_000_000,
+          "data": b"new\n"}),
+    ])
+    r = unpack(client, _replace_layers(sample, [lower, upper]))
+    assert r.status_code == 200, r.text
+    fs = read_rootfs(r.content)
+    assert fs["app/data/thing/x"] == ("file", b"new\n")
+    ms = members_by_name(r.content)
+    d = ms["app/data/thing"]
+    assert (d.mode, d.uid, d.gid, d.mtime) == (0o755, 5, 6, 1_600_000_000)
+    f = ms["app/data/thing/x"]
+    assert (f.mode, f.uid, f.gid, f.mtime) == (0o644, 7, 8, 1_700_000_000)
+
+
+def test_request_scratch_dir_removed_after_download(client, sample):
+    import os
+
+    import app.main as main
+
+    before = set(os.listdir(main.WORK_ROOT))
+    r = unpack(client, sample)
+    assert r.status_code == 200
+    after = set(os.listdir(main.WORK_ROOT))
+    assert after == before
+
+
+def test_request_scratch_dir_removed_after_failure(client, sample):
+    import os
+
+    import app.main as main
+
+    before = set(os.listdir(main.WORK_ROOT))
+    bad = LayoutEditor(sample)
+    bad.set_layer_blob(0, MT_LAYER_GZ, b"definitely not gzip")
+    r = unpack(client, bad.to_bytes())
+    assert r.status_code == 400
+    assert set(os.listdir(main.WORK_ROOT)) == before
+
+
+def test_scratch_cleanup_survives_restrictive_modes(tmp_path):
+    import os
+
+    from app.unpacker import rmtree
+
+    root = tmp_path / "req-x"
+    deep = root / "rootfs" / "deep"
+    deep.mkdir(parents=True)
+    (deep / "file").write_text("x")
+    os.chmod(deep, 0o000)
+    os.chmod(root / "rootfs", 0o555)
+    rmtree(str(root))
+    assert not root.exists()
+

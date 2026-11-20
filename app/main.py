@@ -7,14 +7,15 @@ import os
 import shutil
 import tempfile
 from contextlib import asynccontextmanager
-from functools import partial
+
+import anyio
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
 from .sample_image import build_sample_image
-from .unpacker import CHUNK, UnpackError, unpack_image
+from .unpacker import CHUNK, UnpackError, rmtree, unpack_image
 
 logger = logging.getLogger("oci-unpacker")
 
@@ -24,6 +25,26 @@ WORK_ROOT = os.environ.get(
 SAMPLE_IMAGE_PATH = os.path.join(WORK_ROOT, "sample-image.tar")
 
 
+class _CleanedFileResponse(FileResponse):
+    """A file response that removes its scratch directory afterwards.
+
+    Cleanup happens in ``finally`` so it also runs when the client
+    disconnects half-way through the download.
+    """
+
+    def __init__(self, path, scratch_dir, **kwargs):
+        super().__init__(path, **kwargs)
+        self._scratch_dir = scratch_dir
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Shielded: a cancelled transfer must not skip cleanup.
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(rmtree, self._scratch_dir)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     os.makedirs(WORK_ROOT, exist_ok=True)
@@ -31,7 +52,7 @@ async def lifespan(app: FastAPI):
     # requests.
     for name in os.listdir(WORK_ROOT):
         if name.startswith("req-"):
-            shutil.rmtree(os.path.join(WORK_ROOT, name), ignore_errors=True)
+            rmtree(os.path.join(WORK_ROOT, name))
     build_sample_image(SAMPLE_IMAGE_PATH)
     yield
 
@@ -46,6 +67,8 @@ app = FastAPI(
         "* supports plain and gzip layers;\n"
         "* whiteouts / opaque markers only delete lower-layer content;\n"
         "* hardlink overwrite is byte-safe for the other end;\n"
+        "* output preserves stacked mode, numeric UID/GID and mtime, and works "
+        "with `000`/`0555` entries even when the service runs as non-root;\n"
         "* paths and links can never escape the per-request sandbox;\n"
         "* any missing/corrupt/illegal input fails the whole request.\n\n"
         "Try it: download `GET /sample-image`, then upload it to `POST /unpack`."
@@ -113,15 +136,18 @@ def unpack(
             shutil.copyfileobj(file.file, out, CHUNK)
         rootfs_tar = unpack_image(upload_path, work)
     except UnpackError as exc:
-        shutil.rmtree(work, ignore_errors=True)
+        rmtree(work)
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
-        shutil.rmtree(work, ignore_errors=True)
+        rmtree(work)
         logger.exception("unexpected error while unpacking")
         raise HTTPException(status_code=500, detail="internal error")
-    return FileResponse(
+    # The response streams the archive from the scratch directory; the
+    # response removes that directory once the transfer ends -- completed or
+    # not.
+    return _CleanedFileResponse(
         rootfs_tar,
+        work,
         media_type="application/x-tar",
         filename="rootfs.tar",
-        background=BackgroundTask(partial(shutil.rmtree, work, ignore_errors=True)),
     )

@@ -2,6 +2,21 @@ services:
   unpacker:
     build: .
     image: oci-unpacker:latest
+    # Run unprivileged, matching the image's USER.  The service never needs
+    # root: image ownership and restrictive modes are recorded in memory and
+    # only written to the produced tar.
+    user: "10001:10001"
+    read_only: true
     ports:
       - "8000:8000"
+    environment:
+      UNPACK_WORKDIR: /srv/work
+      TMPDIR: /tmp
+    volumes:
+      - unpack-work:/srv/work
+    tmpfs:
+      - /tmp
     restart: unless-stopped
+
+volumes:
+  unpack-work:

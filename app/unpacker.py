@@ -8,6 +8,10 @@ Guarantees provided by this module:
   (decompressed) layer tar bytes;
 * layers are applied in manifest order, restoring regular files,
   directories, symlinks, hardlinks and permission bits;
+* the output tar carries each path's stacked mode, numeric UID/GID and
+  mtime from the layers, even when the service itself runs unprivileged
+  (the scratch rootfs is kept owner-writable and readable and is never
+  chowned, so ``000``/``0555`` modes cannot break the request or cleanup);
 * whiteouts (``.wh.<name>``) and opaque markers (``.wh..wh..opq``) only
   remove *lower*-layer content.  A marker never deletes content that is
   added by the same layer, no matter where the marker sits inside the
@@ -46,6 +50,20 @@ GZIP_MEDIA_TYPES = {
 
 WHITEOUT_PREFIX = ".wh."
 OPAQUE_MARKER = ".wh..wh..opq"
+
+# Directories that a layer creates only implicitly (because it contains an
+# entry below them) get these neutral metadata, mirroring how OCI runtimes
+# materialise missing parents.
+IMPLICIT_DIR_MODE = 0o755
+IMPLICIT_DIR_UID = 0
+IMPLICIT_DIR_GID = 0
+
+# The scratch rootfs is kept owner-accessible no matter what modes the image
+# declares; final modes are recorded separately and only written to the
+# output tar.  That way ``000``/``0555`` entries cannot make an unprivileged
+# service fail to read its own output or fail to clean up.
+SANDBOX_DIR_MODE = 0o700
+SANDBOX_FILE_MODE = 0o600
 
 
 class UnpackError(Exception):
@@ -90,7 +108,7 @@ def _read_json(path, what):
 
 
 def _normalize_archive_name(name, what):
-    """Lexically normalize a tar member name; reject anything unsafe."""
+    """Validate and lexically normalize a path; reject anything unsafe."""
     if not isinstance(name, str) or "\x00" in name:
         raise UnpackError(f"{what}: invalid name {name!r}")
     if name.startswith("/"):
@@ -312,6 +330,63 @@ def _check_link_target(root, dest_dir_abs, linkname):
 # ---------------------------------------------------------------------------
 
 
+def rmtree(path):
+    """Best-effort recursive delete that also works for non-root users.
+
+    The sandbox never carries restrictive image modes, but cleanup must not
+    be defeated by unreadable leftovers either (for example a directory
+    written by an older version of the service).  Directories are made
+    owner-accessible before descending into them.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return
+
+    # Iterative post-order walk: (path, visited_children) frames.
+    stack = [(path, False)]
+    while stack:
+        current, visited = stack.pop()
+        if visited:
+            try:
+                os.rmdir(current)
+            except OSError:
+                pass
+            continue
+        try:
+            os.chmod(current, SANDBOX_DIR_MODE)
+        except OSError:
+            pass
+        try:
+            names = os.listdir(current)
+        except OSError:
+            names = []
+        stack.append((current, True))
+        for name in names:
+            child = os.path.join(current, name)
+            try:
+                cst = os.lstat(child)
+            except OSError:
+                continue
+            if stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode):
+                stack.append((child, False))
+            else:
+                try:
+                    os.unlink(child)
+                except OSError:
+                    try:
+                        os.chmod(current, SANDBOX_DIR_MODE)
+                        os.unlink(child)
+                    except OSError:
+                        pass
+
+
 def _remove_existing(path):
     """Delete *path* (file/symlink/dir tree) if it exists."""
     try:
@@ -319,46 +394,79 @@ def _remove_existing(path):
     except FileNotFoundError:
         return
     if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-        shutil.rmtree(path)
+        rmtree(path)
     else:
         os.unlink(path)
 
 
-def _drop_dir_meta(dir_meta, path, include_self):
-    prefix = path + os.sep
-    for key in [k for k in dir_meta if k.startswith(prefix) or (include_self and k == path)]:
-        dir_meta.pop(key, None)
+def _rel(root, path):
+    rel = os.path.relpath(path, root)
+    return "" if rel == "." else rel.replace(os.sep, "/")
 
 
-def _apply_meta(path, member, is_link):
-    if not is_link:
-        os.chmod(path, member.mode & 0o7777)
-    if os.geteuid() == 0:
+def _record_meta(meta, rel, mode, mtime, uid, gid):
+    meta[rel] = (mode & 0o7777, int(mtime), int(uid), int(gid))
+
+
+def _record_member(meta, rel, member):
+    _record_meta(meta, rel, member.mode, member.mtime, member.uid, member.gid)
+
+
+def _drop_meta(meta, rel):
+    """Forget *rel* and everything below it."""
+    prefix = rel + "/"
+    for key in [k for k in meta if k == rel or k.startswith(prefix)]:
+        meta.pop(key, None)
+
+
+def _ensure_dirs(rootfs, path, meta, mtime):
+    """Create *path* and any missing parents inside the sandbox.
+
+    Existing directories keep their recorded metadata.  Missing parents (a
+    path a layer implies but never declares) are given neutral mode and
+    ownership, as OCI runtimes do.  A lower-layer non-directory in the way
+    is replaced: the upper layer's directory shadows it in the merged view.
+    """
+    chain = []
+    cur = path
+    while cur and cur != rootfs:
         try:
-            os.chown(path, member.uid, member.gid, follow_symlinks=False)
-        except OSError:
-            pass
-    try:
-        os.utime(path, (member.mtime, member.mtime), follow_symlinks=False)
-    except (OSError, ValueError):
-        pass
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            chain.append(cur)
+            cur = os.path.dirname(cur)
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            break
+        chain.append(cur)
+        cur = os.path.dirname(cur)
+    for d in reversed(chain):
+        if os.path.lexists(d) and not os.path.isdir(d):
+            _remove_existing(d)
+            _drop_meta(meta, _rel(rootfs, d))
+        os.makedirs(d, exist_ok=True, mode=SANDBOX_DIR_MODE)
+        rel = _rel(rootfs, d)
+        if rel:
+            meta.setdefault(
+                rel,
+                (IMPLICIT_DIR_MODE, int(mtime), IMPLICIT_DIR_UID, IMPLICIT_DIR_GID),
+            )
 
 
-def _apply_entry(tf, member, rel, rootfs, dir_meta):
+def _apply_entry(tf, member, rel, rootfs, meta):
     dest = _resolve_within(rootfs, rel)
+    drel = _rel(rootfs, dest)
     parent = os.path.dirname(dest)
 
     if member.isdir():
         if os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isdir(dest)):
             _remove_existing(dest)
-        os.makedirs(dest, exist_ok=True)
-        # Directory metadata is applied only after all layers are unpacked,
-        # so restrictive modes cannot break writes into this directory and
-        # later entries still update its mtime.
-        dir_meta[dest] = (member.mode & 0o7777, member.mtime, member.uid, member.gid)
+            _drop_meta(meta, drel)
+        _ensure_dirs(rootfs, dest, meta, member.mtime)
+        _record_member(meta, drel, member)
         return
 
-    os.makedirs(parent, exist_ok=True)
+    _ensure_dirs(rootfs, parent, meta, member.mtime)
 
     if member.isreg():
         src = tf.extractfile(member)
@@ -366,6 +474,7 @@ def _apply_entry(tf, member, rel, rootfs, dir_meta):
             raise UnpackError(f"cannot read file entry {rel!r}")
         if os.path.isdir(dest) and not os.path.islink(dest):
             _remove_existing(dest)
+            _drop_meta(meta, drel)
         # Write to a temp file and rename: replacing one end of a hardlink
         # pair must leave the other end's bytes untouched.
         fd, tmp = tempfile.mkstemp(dir=parent, prefix=".unpack-")
@@ -376,12 +485,13 @@ def _apply_entry(tf, member, rel, rootfs, dir_meta):
         finally:
             if os.path.lexists(tmp):
                 os.unlink(tmp)
-        _apply_meta(dest, member, is_link=False)
+        os.chmod(dest, SANDBOX_FILE_MODE)
+        _record_member(meta, drel, member)
     elif member.issym():
         _check_link_target(rootfs, parent, member.linkname)
         _remove_existing(dest)
         os.symlink(member.linkname, dest)
-        _apply_meta(dest, member, is_link=True)
+        _record_member(meta, drel, member)
     elif member.islnk():
         tparts = _normalize_archive_name(member.linkname, f"hardlink target of {rel!r}")
         if not tparts:
@@ -396,19 +506,27 @@ def _apply_entry(tf, member, rel, rootfs, dir_meta):
             os.link(src, dest, follow_symlinks=False)
         except OSError as e:
             raise UnpackError(f"hardlink {rel!r}: {e}")
-        _apply_meta(dest, member, is_link=False)
+        # Both names denote one inode, and the OCI spec says a hardlink entry
+        # takes the target's metadata.  Record the target's stacked values for
+        # this path too, so if a later layer replaces one end the other keeps
+        # its old metadata.
+        target_meta = meta.get(_rel(rootfs, src))
+        if target_meta is None:
+            _record_member(meta, drel, member)
+        else:
+            _record_meta(meta, drel, *target_meta)
     elif member.isfifo():
         _remove_existing(dest)
-        os.mkfifo(dest, member.mode & 0o7777)
-        _apply_meta(dest, member, is_link=False)
+        os.mkfifo(dest, SANDBOX_FILE_MODE)
+        _record_member(meta, drel, member)
     elif member.ischr() or member.isblk():
         _remove_existing(dest)
-        mode = (stat.S_IFCHR if member.ischr() else stat.S_IFBLK) | (member.mode & 0o7777)
+        mode = (stat.S_IFCHR if member.ischr() else stat.S_IFBLK) | SANDBOX_FILE_MODE
         try:
             os.mknod(dest, mode, os.makedev(member.devmajor, member.devminor))
         except PermissionError:
             return  # device nodes need privileges; skip when unprivileged
-        _apply_meta(dest, member, is_link=False)
+        _record_member(meta, drel, member)
     else:
         raise UnpackError(f"unsupported entry type {member.type!r} for {rel!r}")
 
@@ -418,7 +536,7 @@ def _apply_entry(tf, member, rel, rootfs, dir_meta):
 # ---------------------------------------------------------------------------
 
 
-def apply_layer(tar_path, rootfs, dir_meta):
+def apply_layer(tar_path, rootfs, meta):
     try:
         tf = tarfile.open(tar_path, "r:")
     except (tarfile.TarError, OSError) as e:
@@ -454,44 +572,27 @@ def apply_layer(tar_path, rootfs, dir_meta):
         for target in deletions:
             p = _resolve_within(rootfs, "/".join(target))
             _remove_existing(p)
-            _drop_dir_meta(dir_meta, p, include_self=True)
+            _drop_meta(meta, _rel(rootfs, p))
         for d in opaque_dirs:
             p = _resolve_within(rootfs, "/".join(d)) if d else rootfs
             if os.path.isdir(p):
                 for child in os.listdir(p):
                     _remove_existing(os.path.join(p, child))
-            _drop_dir_meta(dir_meta, p, include_self=False)
+            prefix = _rel(rootfs, p)
+            if not prefix:
+                meta.clear()
+            else:
+                for key in [k for k in meta if k.startswith(prefix + "/")]:
+                    meta.pop(key, None)
 
         # Phase 2: write this layer's new content in tar order.
         for m, parts in entries:
             try:
-                _apply_entry(tf, m, "/".join(parts), rootfs, dir_meta)
+                _apply_entry(tf, m, "/".join(parts), rootfs, meta)
             except UnpackError:
                 raise
             except (OSError, ValueError, tarfile.TarError) as e:
                 raise UnpackError(f"failed to apply entry {m.name!r}: {e}")
-
-
-def _apply_deferred_dir_meta(dir_meta):
-    # Deepest directories first so a restrictive parent mode cannot lock us
-    # out of still-pending children.
-    for path in sorted(dir_meta, key=lambda p: -p.count(os.sep)):
-        mode, mtime, uid, gid = dir_meta[path]
-        if not os.path.isdir(path) or os.path.islink(path):
-            continue
-        if os.geteuid() == 0:
-            try:
-                os.chown(path, uid, gid)
-            except OSError:
-                pass
-        try:
-            os.chmod(path, mode)
-        except OSError:
-            pass
-        try:
-            os.utime(path, (mtime, mtime))
-        except (OSError, ValueError):
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -499,19 +600,25 @@ def _apply_deferred_dir_meta(dir_meta):
 # ---------------------------------------------------------------------------
 
 
-def _tar_add(tf, rootfs, rel, inode_map):
-    full = os.path.join(rootfs, rel)
+def _tar_add(tf, rootfs, rel, meta, inode_map):
+    full = os.path.join(rootfs, *rel.split("/"))
     st = os.lstat(full)
     ti = tarfile.TarInfo(rel)
-    ti.mode = stat.S_IMODE(st.st_mode)
-    ti.mtime = int(st.st_mtime)
-    ti.uid = st.st_uid
-    ti.gid = st.st_gid
+    # The sandbox only carries placeholder modes/owners.  The archive must
+    # describe the image: use the metadata stacked from the layers, and fall
+    # back to what the filesystem says for anything implicit.
+    mode, mtime, uid, gid = meta.get(
+        rel, (stat.S_IMODE(st.st_mode), int(st.st_mtime), st.st_uid, st.st_gid)
+    )
+    ti.mode = mode
+    ti.mtime = mtime
+    ti.uid = uid
+    ti.gid = gid
     if stat.S_ISDIR(st.st_mode):
         ti.type = tarfile.DIRTYPE
         tf.addfile(ti)
         for child in sorted(os.listdir(full)):
-            _tar_add(tf, rootfs, rel + "/" + child, inode_map)
+            _tar_add(tf, rootfs, rel + "/" + child, meta, inode_map)
     elif stat.S_ISLNK(st.st_mode):
         ti.type = tarfile.SYMTYPE
         ti.linkname = os.readlink(full)
@@ -519,6 +626,8 @@ def _tar_add(tf, rootfs, rel, inode_map):
     elif stat.S_ISREG(st.st_mode):
         key = (st.st_dev, st.st_ino)
         if st.st_nlink > 1 and key in inode_map:
+            # Another name for the same inode: emit a hardlink entry with
+            # this path's own stacked metadata (the two ends may differ).
             ti.type = tarfile.LNKTYPE
             ti.linkname = inode_map[key]
             tf.addfile(ti)
@@ -546,11 +655,11 @@ def _tar_add(tf, rootfs, rel, inode_map):
         raise UnpackError(f"unsupported file type in rootfs: {rel}")
 
 
-def build_rootfs_tar(rootfs, out_path):
+def build_rootfs_tar(rootfs, out_path, meta):
     tmp = out_path + ".tmp"
     with tarfile.open(tmp, "w", format=tarfile.PAX_FORMAT) as tf:
         for child in sorted(os.listdir(rootfs)):
-            _tar_add(tf, rootfs, child, {})
+            _tar_add(tf, rootfs, child, meta, {})
     os.replace(tmp, out_path)
 
 
@@ -571,11 +680,14 @@ def unpack_image(upload_path, workdir):
 
     rootfs = os.path.join(workdir, "rootfs")
     os.makedirs(rootfs)
-    dir_meta = {}
+    os.chmod(rootfs, SANDBOX_DIR_MODE)
+    # rel path -> (mode, mtime, uid, gid), stacked across layers.  Kept in
+    # memory so the sandbox itself never has to carry image ownership or
+    # restrictive modes.
+    meta = {}
     for tar_path in layer_tars:
-        apply_layer(tar_path, rootfs, dir_meta)
-    _apply_deferred_dir_meta(dir_meta)
+        apply_layer(tar_path, rootfs, meta)
 
     out_path = os.path.join(workdir, "rootfs.tar")
-    build_rootfs_tar(rootfs, out_path)
+    build_rootfs_tar(rootfs, out_path, meta)
     return out_path
